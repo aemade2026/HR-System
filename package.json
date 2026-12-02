@@ -9,6 +9,7 @@
     "landing.html",
     "app.js",
     "api.js",
+    "supabase-config.js",
     "sw.js",
     "styles.css",
     "manifest.json",

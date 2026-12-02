@@ -686,6 +686,141 @@ class AuditMiddleware {
     }
   }
 
+  static #uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  static #capsStorageKey = 'AE_AUDIT_LOG_CAPS';
+  static #schemaCaps = null;
+  static #lastSyncPromise = null;
+
+  static isValidUuid(val) {
+    return this.#uuidPattern.test(String(val || '').trim());
+  }
+
+  static #getSchemaCaps() {
+    if (this.#schemaCaps) return this.#schemaCaps;
+    const defaults = { dropCols: [], performedByMode: 'json' };
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        const raw = sessionStorage.getItem(this.#capsStorageKey);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && Array.isArray(parsed.dropCols)) {
+            this.#schemaCaps = {
+              dropCols: parsed.dropCols,
+              performedByMode: parsed.performedByMode || 'json'
+            };
+            return this.#schemaCaps;
+          }
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    this.#schemaCaps = defaults;
+    return this.#schemaCaps;
+  }
+
+  static #saveSchemaCaps(caps) {
+    this.#schemaCaps = caps;
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(this.#capsStorageKey, JSON.stringify(caps));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  static #buildSupabaseEntry(logEntry, actor, compId, caps) {
+    const entry = {
+      company_id: compId,
+      action: logEntry.action
+    };
+    if (!caps.dropCols.includes('target')) {
+      entry.target = logEntry.target;
+    }
+    if (!caps.dropCols.includes('details')) {
+      entry.details = logEntry.details;
+    }
+    if (!caps.dropCols.includes('performed_by') && caps.performedByMode !== 'omit') {
+      if (caps.performedByMode === 'uuid') {
+        const actorUuid = actor?.user_id || actor?.userId || actor?.id;
+        if (this.isValidUuid(actorUuid)) {
+          entry.performed_by = String(actorUuid).trim();
+        }
+      } else if (caps.performedByMode === 'text') {
+        entry.performed_by = actor?.name || actor?.id || 'SYSTEM';
+      } else {
+        entry.performed_by = logEntry.performedBy;
+      }
+    }
+    return entry;
+  }
+
+  static async #syncToSupabase(logEntry, actor, compId) {
+    if (typeof supabase === 'undefined' || !supabase || typeof supabase.from !== 'function') return;
+    if (!this.isValidUuid(compId)) return;
+
+    if (supabase.auth && typeof supabase.auth.getSession === 'function') {
+      try {
+        const { data } = await supabase.auth.getSession();
+        if (!data?.session) return;
+      } catch {
+        return;
+      }
+    }
+
+    const caps = this.#getSchemaCaps();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const fromQ = supabase.from('audit_logs');
+      if (!fromQ || typeof fromQ.insert !== 'function') return;
+
+      const entry = this.#buildSupabaseEntry(logEntry, actor, compId, caps);
+      const res = await fromQ.insert([entry]);
+      const error = res?.error;
+      if (!error) return;
+
+      const code = String(error.code || '');
+      const msg = String(error.message || '');
+      let adapted = false;
+
+      if (code === 'PGRST204' || code === '42703' || /Could not find the '([^']+)' column/i.test(msg)) {
+        const match = msg.match(/Could not find the '([^']+)' column/i) || msg.match(/column "([^"]+)"/i);
+        const missingCol = match?.[1];
+        if (missingCol && missingCol !== 'company_id' && missingCol !== 'action' && !caps.dropCols.includes(missingCol)) {
+          caps.dropCols.push(missingCol);
+          adapted = true;
+        }
+      } else if (code === '22P02' || /invalid input syntax/i.test(msg)) {
+        if (/uuid/i.test(msg) && entry.performed_by && typeof entry.performed_by === 'object') {
+          const actorUuid = actor?.user_id || actor?.userId || actor?.id;
+          caps.performedByMode = this.isValidUuid(actorUuid) ? 'uuid' : 'omit';
+          adapted = true;
+        } else if (/json/i.test(msg) && typeof entry.performed_by === 'string') {
+          caps.performedByMode = 'json';
+          adapted = true;
+        }
+      }
+
+      if (!adapted) {
+        console.warn('[Supabase AuditLog Insert Warning]:', msg || error);
+        return;
+      }
+      this.#saveSchemaCaps(caps);
+    }
+  }
+
+  static async waitForSync(timeoutMs = 1200) {
+    if (!this.#lastSyncPromise) return;
+    try {
+      await Promise.race([
+        this.#lastSyncPromise,
+        new Promise(resolve => setTimeout(resolve, timeoutMs))
+      ]);
+    } catch {
+      // ignore non-critical audit wait errors
+    }
+  }
+
   /**
    * تسجيل مباشر لحدث تدقيق في audit_logs
    */
@@ -727,33 +862,10 @@ class AuditMiddleware {
       LocalDatabase.saveDB(db);
 
       // مزامنة فورية غير معطلة مع جدول audit_logs في Supabase
-      if (typeof supabase !== 'undefined' && supabase && typeof supabase.from === 'function') {
-        try {
-          const compId = payload?.company_id || (typeof ApiService !== 'undefined' && typeof ApiService.getCurrentCompanyId === 'function' ? ApiService.getCurrentCompanyId() : null);
-          const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-          const sbEntry = {
-            company_id: compId,
-            action: logEntry.action,
-            target: logEntry.target,
-            details: logEntry.details,
-            performed_by: actor.name || actor.id || 'SYSTEM'
-          };
-          if (uuidPattern.test(String(logEntry.targetId || ''))) {
-            sbEntry.target_id = logEntry.targetId;
-          }
-          const fromQ = supabase.from('audit_logs');
-          if (fromQ && typeof fromQ.insert === 'function') {
-            const insRes = fromQ.insert([sbEntry]);
-            if (insRes && typeof insRes.then === 'function') {
-              insRes.then(() => {}).catch(e => {
-                console.warn('[Supabase AuditLog Insert Warning]:', e?.message || e);
-              });
-            }
-          }
-        } catch (e) {
-          console.warn('[Supabase AuditLog Sync Warning]:', e);
-        }
-      }
+      const compId = payload?.company_id || (typeof ApiService !== 'undefined' && typeof ApiService.getCurrentCompanyId === 'function' ? ApiService.getCurrentCompanyId() : null);
+      this.#lastSyncPromise = this.#syncToSupabase(logEntry, actor, compId).catch(e => {
+        console.warn('[Supabase AuditLog Sync Warning]:', e?.message || e);
+      });
 
       return logEntry;
     } catch (err) {
@@ -2307,6 +2419,18 @@ class ApiService {
   static async logout() {
     try {
       const actor = AuditMiddleware.getCurrentActor();
+      const companyId = this.getCurrentCompanyId();
+
+      AuditMiddleware.log({
+        action: 'LOGOUT',
+        actionType: 'تسجيل',
+        target: 'auth',
+        targetId: actor.id,
+        details: `تسجيل خروج المستخدم: ${actor.name} (${actor.id})`,
+        payload: { company_id: companyId }
+      });
+      await AuditMiddleware.waitForSync(1200);
+
       if (supabase && supabase.auth) {
         try { await supabase.auth.signOut(); } catch (e) { console.warn('[Supabase SignOut Warning]:', e); }
       }
@@ -2318,14 +2442,6 @@ class ApiService {
         sessionStorage.removeItem('JISR_AUTH_SESSION');
         sessionStorage.removeItem('JISR_COMPANY_ID');
       }
-
-      AuditMiddleware.log({
-        action: 'LOGOUT',
-        actionType: 'تسجيل',
-        target: 'auth',
-        targetId: actor.id,
-        details: `تسجيل خروج المستخدم: ${actor.name} (${actor.id})`
-      });
 
       return this.#createEnvelope(true, null, null, { message: 'تم تسجيل الخروج بنجاح' });
     } catch (err) {
@@ -4685,6 +4801,42 @@ class ApiService {
      AUDIT LOGS MODULE (سجل الرقابة والتدقيق الأمني)
      ========================================================================== */
 
+  static #normalizeAuditActor(rawPerformedBy) {
+    let parsed = rawPerformedBy;
+    if (typeof parsed === 'string' && parsed.trim().startsWith('{')) {
+      try {
+        parsed = JSON.parse(parsed);
+      } catch {
+        // treat as plain string
+      }
+    }
+    if (parsed && typeof parsed === 'object') {
+      return {
+        id: parsed.id || 'SYSTEM',
+        name: parsed.name || parsed.id || 'النظام الآلي',
+        role: parsed.role || 'system',
+        roleArabic: parsed.roleArabic || this.getRoleArabicTitle(parsed.role)
+      };
+    }
+    const label = parsed ? String(parsed) : '';
+    return {
+      id: label || 'SYSTEM',
+      name: label || 'النظام الآلي',
+      role: 'system',
+      roleArabic: 'مستخدم'
+    };
+  }
+
+  static #inferAuditActionType(action) {
+    const code = String(action || '').toUpperCase();
+    if (code.includes('APPROVE')) return 'اعتماد';
+    if (code.includes('REJECT')) return 'رفض';
+    if (code.includes('DELETE') || code.includes('CLEAR')) return 'حذف';
+    if (code.includes('CREATE') || code.includes('REGISTER') || code.includes('ADD')) return 'إضافة';
+    if (code === 'LOGIN' || code === 'LOGOUT') return 'تسجيل';
+    return 'تعديل';
+  }
+
   static async getAuditLogs(filters = {}, signal = null) {
     try {
       await this.simulateDelay(60, signal);
@@ -4697,7 +4849,7 @@ class ApiService {
       }
 
       // جلب السجلات من Supabase أولاً عند توفر عميل السحابة
-      if (supabase && companyId) {
+      if (supabase && AuditMiddleware.isValidUuid(companyId)) {
         try {
           const fromQ = supabase.from('audit_logs');
           let q = fromQ && typeof fromQ.select === 'function' ? fromQ.select('*') : null;
@@ -4712,14 +4864,9 @@ class ApiService {
               company_id: sl.company_id,
               timestamp: sl.created_at || new Date().toISOString(),
               dateFormatted: sl.created_at ? AuditMiddleware.formatEgyptianDateTime(new Date(sl.created_at)) : '',
-              performedBy: {
-                id: sl.performed_by || 'SYSTEM',
-                name: sl.performed_by || 'النظام الآلي',
-                role: 'system',
-                roleArabic: 'مستخدم'
-              },
+              performedBy: this.#normalizeAuditActor(sl.performed_by),
               action: sl.action || 'MUTATE_DATA',
-              actionType: 'تعديل',
+              actionType: this.#inferAuditActionType(sl.action),
               target: sl.target || 'system',
               targetId: sl.target_id || null,
               details: sl.details || '',

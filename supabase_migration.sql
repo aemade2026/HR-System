@@ -192,6 +192,52 @@ ALTER TABLE public.requests
   ADD COLUMN IF NOT EXISTS review_notes TEXT,
   ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
 
+ALTER TABLE public.audit_logs
+  ADD COLUMN IF NOT EXISTS company_id UUID REFERENCES public.companies(id) ON DELETE CASCADE,
+  ADD COLUMN IF NOT EXISTS action TEXT,
+  ADD COLUMN IF NOT EXISTS target TEXT,
+  ADD COLUMN IF NOT EXISTS target_id TEXT,
+  ADD COLUMN IF NOT EXISTS details TEXT,
+  ADD COLUMN IF NOT EXISTS performed_by JSONB,
+  ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT now();
+
+DO $$
+DECLARE r RECORD;
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'audit_logs'
+       AND column_name = 'performed_by' AND data_type = 'uuid'
+  ) THEN
+    FOR r IN (
+      SELECT con.conname
+        FROM pg_constraint con
+        JOIN pg_class rel ON rel.oid = con.conrelid
+        JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+        JOIN pg_attribute att ON att.attrelid = rel.oid AND att.attnum = ANY(con.conkey)
+       WHERE nsp.nspname = 'public' AND rel.relname = 'audit_logs'
+         AND con.contype = 'f' AND att.attname = 'performed_by'
+    ) LOOP
+      EXECUTE format('ALTER TABLE public.audit_logs DROP CONSTRAINT IF EXISTS %I;', r.conname);
+    END LOOP;
+
+    ALTER TABLE public.audit_logs
+      ALTER COLUMN performed_by TYPE JSONB
+      USING CASE WHEN performed_by IS NULL THEN NULL ELSE to_jsonb(performed_by::text) END;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'audit_logs'
+       AND column_name = 'target_id' AND data_type = 'uuid'
+  ) THEN
+    ALTER TABLE public.audit_logs
+      ALTER COLUMN target_id TYPE TEXT USING target_id::text;
+  END IF;
+END $$;
+
+ALTER TABLE public.audit_logs ALTER COLUMN target_id DROP NOT NULL;
+
 -- ---------------------------------------------------------------------------
 -- 3. THE ACTUAL BUG FIX
 -- The client (api.js) inserts only: company_id, employee_id, request_type,
@@ -375,7 +421,7 @@ CREATE POLICY adjustments_manage ON public.adjustments FOR ALL TO authenticated
   WITH CHECK (company_id = public.my_company_id() AND public.is_manager_or_admin());
 
 CREATE POLICY audit_logs_insert ON public.audit_logs FOR INSERT TO authenticated
-  WITH CHECK (company_id = public.my_company_id());
+  WITH CHECK (company_id = public.my_company_id() OR public.my_role() = 'programmer');
 CREATE POLICY audit_logs_select ON public.audit_logs FOR SELECT TO authenticated
   USING ((company_id = public.my_company_id() AND public.is_manager_or_admin())
          OR public.my_role() = 'programmer');
