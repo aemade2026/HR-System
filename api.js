@@ -4567,33 +4567,44 @@ class ApiService {
       // 1. التحديث في Supabase مع فلتر company_id الإجباري وتفادي تمرير معرف غير UUID لعمود uuid
       let sbSuccess = true;
       if (supabase) {
+        const persistRequestUpdate = async (query, entityInfo) => {
+          const writeRes = await this.sbWrite(
+            query.select('id').maybeSingle(),
+            'تحديث حالة الطلب',
+            entityInfo
+          );
+          if (!writeRes.success) return false;
+          if (writeRes.data && writeRes.data.id) return true;
+
+          const error = new Error('لم يتم تحديث سجل الطلب في السحابة؛ تحقق من وجود الطلب وصلاحية الاعتماد');
+          await this.sbWrite(Promise.resolve({ data: null, error }), 'تحديث حالة الطلب', entityInfo);
+          return false;
+        };
         const updatePayload = {
           status: status,
           review_notes: req.reviewNotes
         };
         if (reqIdIsUUID) {
-          const writeRes = await this.sbWrite(
+          const updated = await persistRequestUpdate(
             supabase
               .from('requests')
               .update(updatePayload)
               .eq('id', requestId)
               .eq('company_id', companyId),
-            'تحديث حالة الطلب',
             { table: 'requests', id: requestId, record: req, action: 'update', payload: updatePayload, match: { id: requestId, company_id: companyId } }
           );
-          if (!writeRes.success) sbSuccess = false;
+          if (!updated) sbSuccess = false;
         } else if (isUUID(onbEmpId)) {
-          const writeRes = await this.sbWrite(
+          const updated = await persistRequestUpdate(
             supabase
               .from('requests')
               .update(updatePayload)
               .eq('employee_id', onbEmpId)
               .eq('request_type', 'onboarding')
               .eq('company_id', companyId),
-            'تحديث حالة الطلب',
             { table: 'requests', id: requestId, record: req, action: 'update', payload: updatePayload, match: { employee_id: onbEmpId, request_type: 'onboarding', company_id: companyId } }
           );
-          if (!writeRes.success) sbSuccess = false;
+          if (!updated) sbSuccess = false;
         } else {
           // الطلب مُعرّف محلياً (مثل REQ-...): نتحقق إن كان قد رُفع مسبقاً أو ندرجه كسجل جديد للحصول على UUID حقيقي
           let syncedRowId = null;
@@ -4612,16 +4623,15 @@ class ApiService {
           }
 
           if (syncedRowId) {
-            const writeRes = await this.sbWrite(
+            const updated = await persistRequestUpdate(
               supabase
                 .from('requests')
                 .update(updatePayload)
                 .eq('id', syncedRowId)
                 .eq('company_id', companyId),
-              'تحديث حالة الطلب',
               { table: 'requests', id: syncedRowId, record: req, action: 'update', payload: updatePayload, match: { id: syncedRowId, company_id: companyId } }
             );
-            if (writeRes.success) {
+            if (updated) {
               req.id = syncedRowId;
               delete req.pendingSync;
               LocalDatabase.clearFromSyncQueue(requestId);
